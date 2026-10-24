@@ -3,6 +3,9 @@ From: visrosa <vivian.rosav@gmail.com>
 Date: Fri, 23 Oct 2026 03:15:28 -0300
 Subject: [PATCH] fix(x11): preserve complete input regions across pass-through
 
+AI disclosure: These changes were developed with AI assistance.
+Fork-only: exclude this patch from upstream pull requests.
+
 ---
  lib/Utils.vala                 | 28 +++++++++++++++----------
  lib/X11InputRegion.vala        | 37 ++++++++++++++++++++++++++++++++++

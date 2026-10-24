@@ -4,6 +4,9 @@ Date: Fri, 23 Oct 2026 06:45:55 -0300
 Subject: [PATCH] fix(dialogs): finish timed out and unavailable portal
  requests locally
 
+AI disclosure: These changes were developed with AI assistance.
+Fork-only: exclude this patch from upstream pull requests.
+
 ---
  src/Dialogs/AccessDialog.vala  | 30 +++++++++++++---
  tests/src/ReliabilityTest.vala | 65 ++++++++++++++++++++++++++++++++--

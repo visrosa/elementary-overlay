@@ -4,6 +4,9 @@ Date: Fri, 23 Oct 2026 06:53:21 -0300
 Subject: [PATCH] fix(shell): balance unredirect inhibition across visibility
  and closure
 
+AI disclosure: These changes were developed with AI assistance.
+Fork-only: exclude this patch from upstream pull requests.
+
 ---
  src/ShellClients/ShellWindow.vala | 56 +++++++++++++++++++++--------
  tests/src/ReliabilityTest.vala    | 58 ++++++++++++++++++++++++++++++-

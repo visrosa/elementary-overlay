@@ -4,6 +4,9 @@ Date: Fri, 23 Oct 2026 06:44:03 -0300
 Subject: [PATCH] fix(apps): publish complete cache snapshots and refresh
  desktop entries
 
+AI disclosure: These changes were developed with AI assistance.
+Fork-only: exclude this patch from upstream pull requests.
+
 ---
  lib/AppSystem/AppCache.vala  | 66 +++++++++++++++++-------------
  lib/AppSystem/AppSystem.vala | 10 +++--

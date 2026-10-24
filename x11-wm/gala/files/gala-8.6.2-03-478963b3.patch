@@ -3,6 +3,9 @@ From: visrosa <vivian.rosav@gmail.com>
 Date: Fri, 23 Oct 2026 03:01:54 -0300
 Subject: [PATCH] fix(vapi): match Mutter 48 key event types
 
+AI disclosure: These changes were developed with AI assistance.
+Fork-only: exclude this patch from upstream pull requests.
+
 ---
  vapi/Clutter-16.metadata | 1 +
  vapi/Clutter-17.metadata | 1 +

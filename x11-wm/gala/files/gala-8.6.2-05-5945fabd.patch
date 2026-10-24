@@ -3,6 +3,9 @@ From: visrosa <vivian.rosav@gmail.com>
 Date: Fri, 23 Oct 2026 03:26:35 -0300
 Subject: [PATCH] fix(input): defer surrounding text until focus is established
 
+AI disclosure: These changes were developed with AI assistance.
+Fork-only: exclude this patch from upstream pull requests.
+
 ---
  src/Misc/InputMethod.vala            |  8 ++-
  src/Misc/SurroundingTextRequest.vala | 41 +++++++++++++++

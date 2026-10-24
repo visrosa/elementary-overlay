@@ -1,5 +1,7 @@
 # Copyright 1999-2026 Gentoo Authors
 # Distributed under the terms of the GNU General Public License v2
+# AI disclosure: This ebuild was adapted with AI assistance.
+# Fork-only: exclude this file from upstream pull requests.
 
 EAPI=8
 
