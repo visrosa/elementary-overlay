@@ -1,0 +1,287 @@
+From a47ee618c143872aa9f45f2df72764bf021e1b4d Mon Sep 17 00:00:00 2001
+From: visrosa <vivian.rosav@gmail.com>
+Date: Fri, 23 Oct 2026 06:58:11 -0300
+Subject: [PATCH] fix(background): release shared file monitors and reuse
+ animation loads
+
+---
+ src/Background/Background.vala      |  21 ++++--
+ src/Background/BackgroundCache.vala |  38 ++++++++--
+ tests/src/ReliabilityTest.vala      | 105 ++++++++++++++++++++++++++++
+ 3 files changed, 155 insertions(+), 9 deletions(-)
+
+diff --git a/src/Background/Background.vala b/src/Background/Background.vala
+index 371ffb5c..fa8bdd7c 100644
+--- a/src/Background/Background.vala
++++ b/src/Background/Background.vala
+@@ -56,19 +56,26 @@ public class Gala.Background : Object {
+     }
+ 
+     public void destroy () {
++        if (cancellable.is_cancelled ()) {
++            return;
++        }
++
+         cancellable.cancel ();
+         remove_animation_timeout ();
+ 
+         var cache = BackgroundCache.get_default ();
+ 
+-        foreach (var watch in file_watches.values) {
+-            cache.disconnect (watch);
++        foreach (var watch in file_watches.entries) {
++            cache.disconnect (watch.value);
++            cache.unmonitor_file (watch.key);
+         }
++        file_watches.clear ();
+ 
+         background_source.changed.disconnect (settings_changed);
+ 
+         if (clock_timezone_handler != 0) {
+             clock.disconnect (clock_timezone_handler);
++            clock_timezone_handler = 0;
+         }
+     }
+ 
+@@ -80,13 +87,15 @@ public class Gala.Background : Object {
+     }
+ 
+     private void set_loaded () {
+-        if (is_loaded)
++        if (is_loaded || cancellable.is_cancelled ())
+             return;
+ 
+         is_loaded = true;
+ 
+         Idle.add (() => {
+-            loaded ();
++            if (!cancellable.is_cancelled ()) {
++                loaded ();
++            }
+             return Source.REMOVE;
+         });
+     }
+@@ -143,6 +152,10 @@ public class Gala.Background : Object {
+     }
+ 
+     private void finish_animation (string[] files) {
++        if (cancellable.is_cancelled ()) {
++            return;
++        }
++
+         set_loaded ();
+ 
+         if (files.length > 1)
+diff --git a/src/Background/BackgroundCache.vala b/src/Background/BackgroundCache.vala
+index 8e601c5c..a4f15e08 100644
+--- a/src/Background/BackgroundCache.vala
++++ b/src/Background/BackgroundCache.vala
+@@ -13,44 +13,72 @@ public class Gala.BackgroundCache : Object {
+     public signal void file_changed (string filename);
+ 
+     private Gee.HashMap<string,FileMonitor> file_monitors;
++    private Gee.HashMap<string,int> file_monitor_users;
+     private BackgroundSource background_source;
+     private Animation animation;
+ 
+     construct {
+         file_monitors = new Gee.HashMap<string,FileMonitor> ();
++        file_monitor_users = new Gee.HashMap<string,int> ();
+     }
+ 
+     public void monitor_file (string filename) {
+-        if (file_monitors.has_key (filename))
++        if (file_monitors.has_key (filename)) {
++            file_monitor_users[filename] = file_monitor_users[filename] + 1;
+             return;
++        }
+ 
+         var file = File.new_for_path (filename);
+         try {
+             var monitor = file.monitor (FileMonitorFlags.NONE, null);
+             monitor.changed.connect (() => {
++                if (animation != null && animation.filename == filename) {
++                    animation = null;
++                }
+                 file_changed (filename);
+             });
+ 
+             file_monitors[filename] = monitor;
++            file_monitor_users[filename] = 1;
+         } catch (Error e) {
+             warning ("Failed to monitor %s: %s", filename, e.message);
+         }
+     }
+ 
++    public void unmonitor_file (string filename) {
++        if (!file_monitors.has_key (filename)) {
++            return;
++        }
++
++        var users = file_monitor_users[filename] - 1;
++        if (users == 0) {
++            if (animation != null && animation.filename == filename) {
++                animation = null;
++            }
++            file_monitors[filename].cancel ();
++            file_monitors.unset (filename);
++            file_monitor_users.unset (filename);
++        } else {
++            file_monitor_users[filename] = users;
++        }
++    }
++
+     public async Animation get_animation (string filename) {
+         if (animation != null && animation.filename == filename) {
++            var cached_animation = animation;
+             Idle.add (() => {
+                 get_animation.callback ();
+                 return Source.REMOVE;
+             });
+             yield;
+ 
+-            return animation;
++            return cached_animation;
+         }
+ 
+-        var animation = new Animation (filename);
++        var loaded_animation = new Animation (filename);
+ 
+-        yield animation.load ();
++        yield loaded_animation.load ();
++        animation = loaded_animation;
+ 
+         Idle.add (() => {
+             get_animation.callback ();
+@@ -58,7 +86,7 @@ public class Gala.BackgroundCache : Object {
+         });
+         yield;
+ 
+-        return animation;
++        return loaded_animation;
+     }
+ 
+     public BackgroundSource get_background_source (Meta.Display display) {
+diff --git a/tests/src/ReliabilityTest.vala b/tests/src/ReliabilityTest.vala
+index 75cfce06..ab24def4 100644
+--- a/tests/src/ReliabilityTest.vala
++++ b/tests/src/ReliabilityTest.vala
+@@ -80,6 +80,9 @@ public class Gala.ReliabilityTest : MutterTestCase {
+         add_test ("Close responses can open a new request", test_reentrant_close);
+         add_test ("Showing an active dialog does not duplicate its request", test_duplicate_dialog);
+         add_test ("Background listeners belong to each actor", test_background_listeners);
++        add_test ("Background monitors survive until their last user leaves", test_background_monitors);
++        add_test ("Background animations reuse the cached load", test_background_animation_cache);
++        add_test ("Destroyed backgrounds discard queued load notifications", test_background_destroy);
+         add_test ("Window snapshots preserve live slots", test_window_snapshots);
+         add_test ("Input methods accept cleared surrounding text", test_cleared_surrounding_text);
+         add_test ("Surrounding text waits for input focus", test_surrounding_focus_order);
+@@ -238,6 +241,108 @@ public class Gala.ReliabilityTest : MutterTestCase {
+ 
+     private delegate bool Condition ();
+ 
++    private void test_background_monitors () {
++        var path = Path.build_filename (Environment.get_user_data_dir (), "gala-monitor-fixture");
++        try {
++            FileUtils.set_contents (path, "initial");
++        } catch (Error e) {
++            assert_no_error (e);
++        }
++        var cache = BackgroundCache.get_default ();
++        var changes = 0;
++        var handler = cache.file_changed.connect ((filename) => {
++            if (filename == path) {
++                changes++;
++            }
++        });
++        cache.monitor_file (path);
++        cache.monitor_file (path);
++        cache.unmonitor_file (path);
++        try {
++            FileUtils.set_contents (path, "still watched");
++        } catch (Error e) {
++            assert_no_error (e);
++        }
++        wait_until (() => changes > 0);
++        wait_for_file_events ();
++        var previous_changes = changes;
++        cache.unmonitor_file (path);
++        try {
++            FileUtils.set_contents (path, "no longer watched");
++        } catch (Error e) {
++            assert_no_error (e);
++        }
++        wait_for_file_events ();
++        assert_cmpint (changes, EQ, previous_changes);
++        cache.disconnect (handler);
++        FileUtils.unlink (path);
++    }
++
++    private void wait_for_file_events () {
++        var elapsed = false;
++        Timeout.add_once (150, () => elapsed = true);
++        wait_until (() => elapsed);
++    }
++
++    private void test_background_animation_cache () {
++        var path = Path.build_filename (Environment.get_user_data_dir (), "gala-animation-fixture.xml");
++        const string XML = "<background><starttime><year>2020</year><month>1</month><day>1</day>" +
++            "<hour>0</hour><minute>0</minute><second>0</second></starttime>" +
++            "<static><duration>30</duration><file>/fixture.png</file></static></background>";
++        try {
++            FileUtils.set_contents (path, XML);
++        } catch (Error e) {
++            assert_no_error (e);
++        }
++        var cache = BackgroundCache.get_default ();
++        Animation? first = null;
++        Animation? second = null;
++        cache.get_animation.begin (path, (obj, res) => first = cache.get_animation.end (res));
++        wait_until (() => first != null);
++        assert_true (first.loaded);
++        cache.get_animation.begin (path, (obj, res) => second = cache.get_animation.end (res));
++        wait_until (() => second != null);
++        assert_true (first == second);
++
++        cache.monitor_file (path);
++        var changed = false;
++        var handler = cache.file_changed.connect ((filename) => changed = filename == path);
++        try {
++            FileUtils.set_contents (path, XML);
++        } catch (Error e) {
++            assert_no_error (e);
++        }
++        wait_until (() => changed);
++        second = null;
++        cache.get_animation.begin (path, (obj, res) => second = cache.get_animation.end (res));
++        wait_until (() => second != null);
++        assert_true (first != second);
++        cache.unmonitor_file (path);
++        first = second;
++        second = null;
++        cache.get_animation.begin (path, (obj, res) => second = cache.get_animation.end (res));
++        wait_until (() => second != null);
++        assert_true (first != second);
++        cache.disconnect (handler);
++        FileUtils.unlink (path);
++    }
++
++    private void test_background_destroy () {
++        var display = context.get_display ();
++        var cache = BackgroundCache.get_default ();
++        var source = cache.get_background_source (display);
++        var background = new Background (display, 0, null, source, GDesktop.BackgroundStyle.NONE);
++        var notifications = 0;
++        background.loaded.connect (() => notifications++);
++        background.destroy ();
++        background.destroy ();
++        var idle_ran = false;
++        Idle.add_once (() => idle_ran = true);
++        wait_until (() => idle_ran);
++        assert_cmpint (notifications, EQ, 0);
++        cache.release_background_source ();
++    }
++
+     private class RecordingFocus : Clutter.InputFocus {
+         public int requests;
+ 

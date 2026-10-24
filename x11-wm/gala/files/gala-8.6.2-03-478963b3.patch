@@ -1,0 +1,55 @@
+From 478963b37028b429b54f5502c2629565a8d7cf39 Mon Sep 17 00:00:00 2001
+From: visrosa <vivian.rosav@gmail.com>
+Date: Fri, 23 Oct 2026 03:01:54 -0300
+Subject: [PATCH] fix(vapi): match Mutter 48 key event types
+
+---
+ vapi/Clutter-16.metadata | 1 +
+ vapi/Clutter-17.metadata | 1 +
+ vapi/Clutter-18.metadata | 1 +
+ vapi/mutter-clutter.vapi | 4 ++++
+ 4 files changed, 7 insertions(+)
+
+diff --git a/vapi/Clutter-16.metadata b/vapi/Clutter-16.metadata
+index 725d2e50..c559f31d 100644
+--- a/vapi/Clutter-16.metadata
++++ b/vapi/Clutter-16.metadata
+@@ -145,3 +145,4 @@ EVENT_STOP skip=false type="bool"
+ EVENT_PROPAGATE skip=false type="bool"
+ 
+ InputMethod.set_surrounding.text nullable
++KeyEvent cname="ClutterEvent"
+diff --git a/vapi/Clutter-17.metadata b/vapi/Clutter-17.metadata
+index 6addd39c..bd2fac90 100644
+--- a/vapi/Clutter-17.metadata
++++ b/vapi/Clutter-17.metadata
+@@ -146,3 +146,4 @@ EVENT_STOP skip=false type="bool"
+ EVENT_PROPAGATE skip=false type="bool"
+ 
+ InputMethod.set_surrounding.text nullable
++KeyEvent cname="ClutterEvent"
+diff --git a/vapi/Clutter-18.metadata b/vapi/Clutter-18.metadata
+index 6addd39c..bd2fac90 100644
+--- a/vapi/Clutter-18.metadata
++++ b/vapi/Clutter-18.metadata
+@@ -146,3 +146,4 @@ EVENT_STOP skip=false type="bool"
+ EVENT_PROPAGATE skip=false type="bool"
+ 
+ InputMethod.set_surrounding.text nullable
++KeyEvent cname="ClutterEvent"
+diff --git a/vapi/mutter-clutter.vapi b/vapi/mutter-clutter.vapi
+index e9b43cb8..7c2473c5 100644
+--- a/vapi/mutter-clutter.vapi
++++ b/vapi/mutter-clutter.vapi
+@@ -6564,7 +6564,11 @@ namespace Clutter {
+ 		public GLib.Value initial { owned get; set; }
+ 		public GLib.Type value_type { get; construct; }
+ 	}
++#if HAS_MUTTER48
++	[CCode (cheader_filename = "clutter/clutter.h", cname = "ClutterEvent", has_type_id = false)]
++#else
+ 	[CCode (cheader_filename = "clutter/clutter.h", has_type_id = false)]
++#endif
+ 	[Compact]
+ 	public class KeyEvent : Clutter.Event {
+ 	}

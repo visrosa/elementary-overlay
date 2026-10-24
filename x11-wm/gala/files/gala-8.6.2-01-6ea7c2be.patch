@@ -1,0 +1,35 @@
+From 6ea7c2be6b4e5be1b1795f6f84b90d95cf3ce73e Mon Sep 17 00:00:00 2001
+From: Leo <lenemter@gmail.com>
+Date: Sun, 11 Oct 2026 19:54:26 +0300
+Subject: [PATCH] BackgroundContainer: don't disconnect monitors_changed signal
+ (#2956)
+
+---
+ src/Background/BackgroundContainer.vala | 7 +------
+ 1 file changed, 1 insertion(+), 6 deletions(-)
+
+diff --git a/src/Background/BackgroundContainer.vala b/src/Background/BackgroundContainer.vala
+index 8c299638..c255be4a 100644
+--- a/src/Background/BackgroundContainer.vala
++++ b/src/Background/BackgroundContainer.vala
+@@ -2,7 +2,7 @@
+  * SPDX-License-Identifier: GPL-3.0-or-later
+  * SPDX-FileCopyrightText: 2013 Tom Beckmann
+  *                         2013 Rico Tzschichholz
+- *                         2025 elementary, Inc. (https://elementary.io)
++ *                         2025-2026 elementary, Inc. (https://elementary.io)
+  */
+ 
+ public class Gala.BackgroundContainer : Meta.BackgroundGroup {
+@@ -39,11 +39,6 @@ public class Gala.BackgroundContainer : Meta.BackgroundGroup {
+         update ();
+     }
+ 
+-    ~BackgroundContainer () {
+-        unowned var monitor_manager = display.get_context ().get_backend ().get_monitor_manager ();
+-        monitor_manager.monitors_changed.disconnect (update);
+-    }
+-
+     private void update () {
+         var reference_child = (get_child_at_index (0) as BackgroundManager);
+         if (reference_child != null)

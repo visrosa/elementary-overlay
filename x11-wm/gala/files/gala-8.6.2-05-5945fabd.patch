@@ -1,0 +1,227 @@
+From 5945fabdfc01b766bef2d5ce47cbe8df589ae9d2 Mon Sep 17 00:00:00 2001
+From: visrosa <vivian.rosav@gmail.com>
+Date: Fri, 23 Oct 2026 03:26:35 -0300
+Subject: [PATCH] fix(input): defer surrounding text until focus is established
+
+---
+ src/Misc/InputMethod.vala            |  8 ++-
+ src/Misc/SurroundingTextRequest.vala | 41 +++++++++++++++
+ src/meson.build                      |  1 +
+ tests/src/ReliabilityTest.vala       | 79 ++++++++++++++++++++++++++++
+ 4 files changed, 127 insertions(+), 2 deletions(-)
+ create mode 100644 src/Misc/SurroundingTextRequest.vala
+
+diff --git a/src/Misc/InputMethod.vala b/src/Misc/InputMethod.vala
+index 81143c48..78e948c3 100644
+--- a/src/Misc/InputMethod.vala
++++ b/src/Misc/InputMethod.vala
+@@ -14,6 +14,7 @@ public class Gala.InputMethod : Clutter.InputMethod {
+ 
+     private IBus.Bus bus;
+     private IBus.InputContext? context;
++    private SurroundingTextRequest surrounding_request;
+ 
+     private bool preedit_visible;
+     private string? preedit_text;
+@@ -33,6 +34,7 @@ public class Gala.InputMethod : Clutter.InputMethod {
+     }
+ 
+     construct {
++        surrounding_request = new SurroundingTextRequest (this);
+ #if HAS_MUTTER47
+         osk_manager = new OSKManager (Utils.get_clutter_backend_from_display (display).get_default_seat ());
+ #else
+@@ -113,7 +115,7 @@ public class Gala.InputMethod : Clutter.InputMethod {
+     }
+ 
+     private void on_require_surrounding_text () {
+-        request_surrounding ();
++        surrounding_request.request ();
+     }
+ 
+     private void on_delete_surrounding_text (int offset, uint length) {
+@@ -173,11 +175,12 @@ public class Gala.InputMethod : Clutter.InputMethod {
+ 
+     private void maybe_request_surrounding () {
+         if (context != null && context.needs_surrounding_text ()) {
+-            request_surrounding ();
++            surrounding_request.request ();
+         }
+     }
+ 
+     public override void focus_in (Clutter.InputFocus actor) {
++        surrounding_request.focus_in (actor);
+         update_capabilities ();
+         context?.set_content_type (input_purpose, input_hints);
+         maybe_request_surrounding ();
+@@ -186,6 +189,7 @@ public class Gala.InputMethod : Clutter.InputMethod {
+     }
+ 
+     public override void focus_out () {
++        surrounding_request.focus_out ();
+         context?.set_content_type (0, 0);
+         context?.reset ();
+ 
+diff --git a/src/Misc/SurroundingTextRequest.vala b/src/Misc/SurroundingTextRequest.vala
+new file mode 100644
+index 00000000..62d46fb1
+--- /dev/null
++++ b/src/Misc/SurroundingTextRequest.vala
+@@ -0,0 +1,41 @@
++/*
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++internal class Gala.SurroundingTextRequest : Object {
++    private weak Clutter.InputMethod? method;
++    private weak Clutter.InputFocus? focus;
++    private uint source_id;
++
++    public SurroundingTextRequest (Clutter.InputMethod method) {
++        this.method = method;
++    }
++
++    public void focus_in (Clutter.InputFocus focus) {
++        focus_out ();
++        this.focus = focus;
++    }
++
++    public void focus_out () {
++        focus = null;
++        if (source_id != 0) {
++            Source.remove (source_id);
++            source_id = 0;
++        }
++    }
++
++    public void request () {
++        if (focus == null || source_id != 0) {
++            return;
++        }
++
++        // Mutter invokes the input-method hook before marking InputFocus focused.
++        source_id = Idle.add (() => {
++            source_id = 0;
++            if (method != null && focus != null && focus.is_focused ()) {
++                method.request_surrounding ();
++            }
++            return Source.REMOVE;
++        });
++    }
++}
+diff --git a/src/meson.build b/src/meson.build
+index 6b941f24..73a8ea4f 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -29,6 +29,7 @@ gala_bin_sources = files(
+     'Misc/DBusAccelerator.vala',
+     'Misc/DesktopIntegration.vala',
+     'Misc/InputMethod.vala',
++    'Misc/SurroundingTextRequest.vala',
+     'Misc/KeyboardManager.vala',
+     'Misc/LockScreenManager.vala',
+     'Misc/NotificationsManager.vala',
+diff --git a/tests/src/ReliabilityTest.vala b/tests/src/ReliabilityTest.vala
+index df69418f..220959f3 100644
+--- a/tests/src/ReliabilityTest.vala
++++ b/tests/src/ReliabilityTest.vala
+@@ -53,6 +53,11 @@ public class Gala.ReliabilityTest : MutterTestCase {
+             return false;
+         }
+ 
++        if (domain == "IBUS" && message == "Unable to connect to ibus: Could not connect: No such file or directory") {
++            // The isolated test runner deliberately points IBus at a nonexistent socket.
++            return false;
++        }
++
+         return base.fatal_log_handler (domain, level, message);
+     }
+ 
+@@ -65,6 +70,9 @@ public class Gala.ReliabilityTest : MutterTestCase {
+         add_test ("Background listeners belong to each actor", test_background_listeners);
+         add_test ("Window snapshots preserve live slots", test_window_snapshots);
+         add_test ("Input methods accept cleared surrounding text", test_cleared_surrounding_text);
++        add_test ("Surrounding text waits for input focus", test_surrounding_focus_order);
++        add_test ("Focus-out cancels pending surrounding text", test_surrounding_focus_out);
++        add_test ("Focus changes discard the old surrounding request", test_surrounding_focus_change);
+     }
+ 
+     private void test_hidden_dialog () {
+@@ -163,6 +171,77 @@ public class Gala.ReliabilityTest : MutterTestCase {
+ 
+     private delegate bool Condition ();
+ 
++    private class RecordingFocus : Clutter.InputFocus {
++        public int requests;
++
++        public override void request_surrounding () {
++            assert_true (is_focused ());
++            requests++;
++            set_surrounding ("fixture", 0, 0);
++        }
++    }
++
++    private class RecordingInputMethod : Clutter.InputMethod {
++        public SurroundingTextRequest surrounding;
++        public int updates;
++
++        construct {
++            surrounding = new SurroundingTextRequest (this);
++        }
++
++        public override void focus_in (Clutter.InputFocus focus) {
++            assert_false (focus.is_focused ());
++            surrounding.focus_in (focus);
++            surrounding.request ();
++        }
++
++        public override void focus_out () {
++            surrounding.focus_out ();
++        }
++
++        public override void set_surrounding (string? text, uint cursor, uint anchor) {
++            updates++;
++        }
++    }
++
++    private void test_surrounding_focus_order () {
++        var recording = new RecordingInputMethod ();
++        Clutter.InputMethod method = recording;
++        var focus = new RecordingFocus ();
++        method.focus_in (focus);
++        recording.surrounding.request ();
++        recording.surrounding.request ();
++        assert_cmpint (focus.requests, EQ, 0);
++        wait_until (() => focus.requests == 1);
++        assert_cmpint (recording.updates, EQ, 1);
++        method.focus_out ();
++    }
++
++    private void test_surrounding_focus_out () {
++        var recording = new RecordingInputMethod ();
++        Clutter.InputMethod method = recording;
++        var focus = new RecordingFocus ();
++        method.focus_in (focus);
++        method.focus_out ();
++        recording.surrounding.request ();
++        var idle_ran = false;
++        Idle.add_once (() => idle_ran = true);
++        wait_until (() => idle_ran);
++        assert_cmpint (focus.requests, EQ, 0);
++    }
++
++    private void test_surrounding_focus_change () {
++        var recording = new RecordingInputMethod ();
++        Clutter.InputMethod method = recording;
++        var first = new RecordingFocus ();
++        var second = new RecordingFocus ();
++        method.focus_in (first);
++        method.focus_in (second);
++        wait_until (() => second.requests == 1);
++        assert_cmpint (first.requests, EQ, 0);
++        method.focus_out ();
++    }
++
+     private void test_cleared_surrounding_text () {
+         var input = new InputMethod (context.get_display ());
+         input.set_surrounding ("example", 3, 3);

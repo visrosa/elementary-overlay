@@ -1,0 +1,292 @@
+From 0a22f96f6d86f378e37ce3e8f00ce62af994711b Mon Sep 17 00:00:00 2001
+From: visrosa <vivian.rosav@gmail.com>
+Date: Fri, 23 Oct 2026 06:53:21 -0300
+Subject: [PATCH] fix(shell): balance unredirect inhibition across visibility
+ and closure
+
+---
+ src/ShellClients/ShellWindow.vala | 56 +++++++++++++++++++++--------
+ tests/src/ReliabilityTest.vala    | 58 ++++++++++++++++++++++++++++++-
+ tests/src/Unredirect.c            | 39 +++++++++++++++++++++
+ tests/src/Unredirect.h            |  3 ++
+ tests/src/meson.build             | 15 ++++++++
+ 5 files changed, 155 insertions(+), 16 deletions(-)
+ create mode 100644 tests/src/Unredirect.c
+ create mode 100644 tests/src/Unredirect.h
+
+diff --git a/src/ShellClients/ShellWindow.vala b/src/ShellClients/ShellWindow.vala
+index d8bbd548..74f116ee 100644
+--- a/src/ShellClients/ShellWindow.vala
++++ b/src/ShellClients/ShellWindow.vala
+@@ -23,8 +23,21 @@ public abstract class Gala.ShellWindow : PositionedWindow, GestureTarget {
+ 
+     private double multitasking_view_progress = 0;
+     private int animations_ongoing = 0;
++    private bool unredirect_inhibited;
++    private bool unmanaged;
++
++    construct {
++        window.unmanaging.connect (() => {
++            unmanaged = true;
++            set_unredirect_inhibited (false);
++        });
++    }
+ 
+     public virtual void propagate (UpdateType update_type, GestureAction action, double progress) {
++        if (unmanaged) {
++            return;
++        }
++
+         switch (update_type) {
+             case START:
+                 animations_ongoing++;
+@@ -55,25 +68,16 @@ public abstract class Gala.ShellWindow : PositionedWindow, GestureTarget {
+ 
+     private void update_visibility () {
+         unowned var window_actor = (Meta.WindowActor) window.get_compositor_private ();
++        if (window_actor == null) {
++            return;
++        }
+ 
+         var visible = get_hidden_progress () < 0.1;
+         var animating = animations_ongoing > 0;
+ 
+         window_actor.visible = animating || visible;
+ 
+-        if (window_actor.visible) {
+-#if HAS_MUTTER48
+-            window.display.get_compositor ().disable_unredirect ();
+-#else
+-            window.display.disable_unredirect ();
+-#endif
+-        } else {
+-#if HAS_MUTTER48
+-            window.display.get_compositor ().enable_unredirect ();
+-#else
+-            window.display.enable_unredirect ();
+-#endif
+-        }
++        set_unredirect_inhibited (window_actor.visible);
+ 
+         if (!Meta.Util.is_wayland_compositor ()) {
+             if (window_actor.visible) {
+@@ -90,10 +94,32 @@ public abstract class Gala.ShellWindow : PositionedWindow, GestureTarget {
+             }
+ 
+             unowned var transient_window_actor = (Meta.WindowActor) transient.get_compositor_private ();
+-
+-            transient_window_actor.visible = visible && !animating;
++            if (transient_window_actor != null) {
++                transient_window_actor.visible = visible && !animating;
++            }
+ 
+             return true;
+         });
+     }
++
++    private void set_unredirect_inhibited (bool inhibit) {
++        if (unredirect_inhibited == inhibit) {
++            return;
++        }
++
++        unredirect_inhibited = inhibit;
++        if (inhibit) {
++#if HAS_MUTTER48
++            window.display.get_compositor ().disable_unredirect ();
++#else
++            window.display.disable_unredirect ();
++#endif
++        } else {
++#if HAS_MUTTER48
++            window.display.get_compositor ().enable_unredirect ();
++#else
++            window.display.enable_unredirect ();
++#endif
++        }
++    }
+ }
+diff --git a/tests/src/ReliabilityTest.vala b/tests/src/ReliabilityTest.vala
+index 3db54100..75cfce06 100644
+--- a/tests/src/ReliabilityTest.vala
++++ b/tests/src/ReliabilityTest.vala
+@@ -51,13 +51,18 @@ public class Gala.TestAccessDialog : AccessDialog {
+ 
+ public class Gala.ReliabilityTest : MutterTestCase {
+     public static string executable_path;
++    private bool awaiting_ibus_failure;
++
++    [CCode (cheader_filename = "Unredirect.h", cname = "gala_test_unredirect_balance")]
++    private extern static int unredirect_balance ();
+ 
+     protected override bool fatal_log_handler (string? domain, LogLevelFlags level, string message) {
+         if (domain == "libmutter" && message == "There is no colord server available") {
+             return false;
+         }
+ 
+-        if (domain == "IBUS" && message == "Unable to connect to ibus: Could not connect: No such file or directory") {
++        if (awaiting_ibus_failure && domain == "IBUS" &&
++            message == "Unable to connect to ibus: Could not connect: No such file or directory") {
+             // The isolated test runner deliberately points IBus at a nonexistent socket.
+             return false;
+         }
+@@ -80,6 +85,7 @@ public class Gala.ReliabilityTest : MutterTestCase {
+         add_test ("Surrounding text waits for input focus", test_surrounding_focus_order);
+         add_test ("Focus-out cancels pending surrounding text", test_surrounding_focus_out);
+         add_test ("Focus changes discard the old surrounding request", test_surrounding_focus_change);
++        add_test ("Shell visibility balances unredirect through nested animations and closure", test_shell_unredirect);
+     }
+ 
+     private void test_hidden_dialog () {
+@@ -304,9 +310,19 @@ public class Gala.ReliabilityTest : MutterTestCase {
+     }
+ 
+     private void test_cleared_surrounding_text () {
++        var disconnected = false;
++        awaiting_ibus_failure = true;
++        var handler = Log.set_handler ("IBUS", LogLevelFlags.LEVEL_WARNING | LogLevelFlags.FLAG_FATAL,
++            (domain, level, message) => {
++                assert_cmpstr (message, EQ, "Unable to connect to ibus: Could not connect: No such file or directory");
++                disconnected = true;
++            });
+         var input = new InputMethod (context.get_display ());
+         input.set_surrounding ("example", 3, 3);
+         input.set_surrounding (null, 0, 0);
++        wait_until (() => disconnected);
++        Log.remove_handler ("IBUS", handler);
++        awaiting_ibus_failure = false;
+     }
+ 
+     private void wait_until (Condition condition) {
+@@ -319,6 +335,46 @@ public class Gala.ReliabilityTest : MutterTestCase {
+         Source.remove (tick);
+     }
+ 
++    private void test_shell_unredirect () {
++        Subprocess client;
++        try {
++            client = new Subprocess (SubprocessFlags.STDIN_PIPE, executable_path, "--window-client");
++        } catch (Error e) {
++            assert_no_error (e);
++            return;
++        }
++
++        var display = context.get_display ();
++        wait_until (() => display.list_all_windows ().length () == 2);
++        var shell = new ExtendedBehaviorWindow (display.list_all_windows ().data);
++        assert_cmpint (unredirect_balance (), EQ, 0);
++        shell.propagate (START, MULTITASKING_VIEW, 0);
++        assert_cmpint (unredirect_balance (), EQ, 1);
++        shell.propagate (START, MULTITASKING_VIEW, 0);
++        assert_cmpint (unredirect_balance (), EQ, 1);
++        shell.propagate (UPDATE, MULTITASKING_VIEW, 1);
++        shell.propagate (END, MULTITASKING_VIEW, 1);
++        assert_cmpint (unredirect_balance (), EQ, 1);
++        shell.propagate (END, MULTITASKING_VIEW, 1);
++        assert_cmpint (unredirect_balance (), EQ, 0);
++
++        shell.propagate (START, MULTITASKING_VIEW, 1);
++        assert_cmpint (unredirect_balance (), EQ, 1);
++        try {
++            var input = new DataOutputStream (client.get_stdin_pipe ());
++            input.put_string ("quit\n");
++            input.flush ();
++            wait_until (() => display.list_all_windows ().length () == 0);
++            assert_true (client.wait_check ());
++        } catch (Error e) {
++            client.force_exit ();
++            assert_no_error (e);
++        }
++        assert_cmpint (unredirect_balance (), EQ, 0);
++        shell.propagate (END, MULTITASKING_VIEW, 1);
++        assert_cmpint (unredirect_balance (), EQ, 0);
++    }
++
+     private void test_window_snapshots () {
+         Subprocess client;
+         try {
+diff --git a/tests/src/Unredirect.c b/tests/src/Unredirect.c
+new file mode 100644
+index 00000000..62ee7d0c
+--- /dev/null
++++ b/tests/src/Unredirect.c
+@@ -0,0 +1,39 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++
++#include "Unredirect.h"
++
++static int balance;
++
++#ifdef GALA_TEST_COMPOSITOR_API
++#include <meta/compositor.h>
++#define DISABLE meta_compositor_disable_unredirect
++#define ENABLE meta_compositor_enable_unredirect
++#define OWNER MetaCompositor
++#else
++#include <meta/compositor-mutter.h>
++#define DISABLE meta_disable_unredirect_for_display
++#define ENABLE meta_enable_unredirect_for_display
++#define OWNER MetaDisplay
++#endif
++
++#define REAL_SYMBOL_(name) __real_##name
++#define REAL_SYMBOL(name) REAL_SYMBOL_(name)
++#define WRAP_SYMBOL_(name) __wrap_##name
++#define WRAP_SYMBOL(name) WRAP_SYMBOL_(name)
++
++void REAL_SYMBOL(DISABLE) (OWNER *owner);
++void REAL_SYMBOL(ENABLE) (OWNER *owner);
++
++void WRAP_SYMBOL(DISABLE) (OWNER *owner) {
++    balance++;
++    REAL_SYMBOL(DISABLE) (owner);
++}
++
++void WRAP_SYMBOL(ENABLE) (OWNER *owner) {
++    balance--;
++    REAL_SYMBOL(ENABLE) (owner);
++}
++
++int gala_test_unredirect_balance (void) {
++    return balance;
++}
+diff --git a/tests/src/Unredirect.h b/tests/src/Unredirect.h
+new file mode 100644
+index 00000000..c8906889
+--- /dev/null
++++ b/tests/src/Unredirect.h
+@@ -0,0 +1,3 @@
++#pragma once
++
++int gala_test_unredirect_balance (void);
+diff --git a/tests/src/meson.build b/tests/src/meson.build
+index f1308dc4..eb50aba5 100644
+--- a/tests/src/meson.build
++++ b/tests/src/meson.build
+@@ -5,12 +5,27 @@ foreach source : gala_bin_sources
+     endif
+ endforeach
+ 
++unredirect_c_args = []
++if libmutter_dep.version().version_compare('>= 48')
++    unredirect_c_args += '-DGALA_TEST_COMPOSITOR_API'
++    unredirect_functions = ['meta_compositor_disable_unredirect', 'meta_compositor_enable_unredirect']
++else
++    unredirect_functions = ['meta_disable_unredirect_for_display', 'meta_enable_unredirect_for_display']
++endif
++unredirect_link_args = []
++foreach function : unredirect_functions
++    unredirect_link_args += '-Wl,--wrap=' + function
++endforeach
++
+ reliability_test = executable(
+     'gala-reliability-tests',
+     common_test_sources,
+     reliability_sources,
+     config_header,
+     'ReliabilityTest.vala',
++    'Unredirect.c',
++    c_args: unredirect_c_args,
++    link_args: unredirect_link_args,
+     dependencies: [gala_dep, gala_base_dep, pantheon_desktop_shell_dep],
+     install: false,
+ )

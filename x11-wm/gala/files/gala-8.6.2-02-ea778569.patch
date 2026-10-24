@@ -1,0 +1,744 @@
+From ea778569551fac4d07399d98c1dd83272a861798 Mon Sep 17 00:00:00 2001
+From: visrosa <vivian.rosav@gmail.com>
+Date: Fri, 23 Oct 2026 03:01:35 -0300
+Subject: [PATCH] fix: preserve window state and asynchronous compositor
+ lifetimes
+
+---
+ lib/Gestures/WorkspaceHideTracker.vala  |   3 +-
+ src/Background/BackgroundCache.vala     |   1 +
+ src/Background/BackgroundManager.vala   |  11 +-
+ src/Dialogs/AccessDialog.vala           |  34 ++-
+ src/Dialogs/CloseDialog.vala            |   2 +-
+ src/Dialogs/InhibitShortcutsDialog.vala |   2 +-
+ src/Misc/InputMethod.vala               |   5 +-
+ src/Misc/WindowStateSaver.vala          |  42 +--
+ tests/meson.build                       |   1 +
+ tests/src/ReliabilityTest.vala          | 324 ++++++++++++++++++++++++
+ tests/src/meson.build                   |  18 ++
+ vapi/Clutter-14.metadata                |   2 +
+ vapi/Clutter-15.metadata                |   2 +
+ vapi/Clutter-16.metadata                |   2 +
+ vapi/Clutter-17.metadata                |   2 +
+ vapi/Clutter-18.metadata                |   2 +
+ vapi/mutter-clutter.vapi                |   2 +-
+ 17 files changed, 422 insertions(+), 33 deletions(-)
+ create mode 100644 tests/src/ReliabilityTest.vala
+ create mode 100644 tests/src/meson.build
+
+diff --git a/lib/Gestures/WorkspaceHideTracker.vala b/lib/Gestures/WorkspaceHideTracker.vala
+index a96862fc..bcb129fe 100644
+--- a/lib/Gestures/WorkspaceHideTracker.vala
++++ b/lib/Gestures/WorkspaceHideTracker.vala
+@@ -11,7 +11,8 @@ public class Gala.WorkspaceHideTracker : Object {
+ 
+     public Meta.Display display { private get; construct; }
+ 
+-    private ComputeShouldHideOnWorkspace? compute_func = null;
++    // The panel owns this tracker, so retaining its callback would create a cycle.
++    private unowned ComputeShouldHideOnWorkspace? compute_func = null;
+     private double switch_workspace_progress = 0.0;
+     private bool[] should_hide_on_workspace_cache = {};
+ 
+diff --git a/src/Background/BackgroundCache.vala b/src/Background/BackgroundCache.vala
+index d28c4ead..8e601c5c 100644
+--- a/src/Background/BackgroundCache.vala
++++ b/src/Background/BackgroundCache.vala
+@@ -74,6 +74,7 @@ public class Gala.BackgroundCache : Object {
+     public void release_background_source () {
+         if (--background_source.use_count == 0) {
+             background_source.destroy ();
++            background_source = null;
+         }
+     }
+ }
+diff --git a/src/Background/BackgroundManager.vala b/src/Background/BackgroundManager.vala
+index 6fd8aba8..384fb8f9 100644
+--- a/src/Background/BackgroundManager.vala
++++ b/src/Background/BackgroundManager.vala
+@@ -106,10 +106,11 @@ public class Gala.BackgroundManager : Meta.BackgroundGroup, Gala.BackgroundManag
+             return;
+         }
+ 
++        var loading_actor = new_background_actor;
+         ulong handler = 0;
+         handler = background.loaded.connect (() => {
+             background.disconnect (handler);
+-            background.set_data<ulong> ("background-loaded-handler", 0);
++            loading_actor.set_data<ulong> ("background-loaded-handler", 0);
+ 
+             if (rounded_corners) {
+                 var monitor_geometry = display.get_monitor_geometry (monitor_index);
+@@ -124,11 +125,11 @@ public class Gala.BackgroundManager : Meta.BackgroundGroup, Gala.BackgroundManag
+ 
+             swap_background_actor (animate);
+         });
+-        background.set_data<ulong> ("background-loaded-handler", handler);
++        loading_actor.set_data<ulong> ("background-loaded-handler", handler);
+     }
+ 
+     public new void set_size (float width, float height) {
+-        if (width != background_actor.width || height != background_actor.height) {
++        if (background_actor == null || width != background_actor.width || height != background_actor.height) {
+             update_background_actor (false);
+         }
+     }
+@@ -168,10 +169,10 @@ public class Gala.BackgroundManager : Meta.BackgroundGroup, Gala.BackgroundManag
+                 changed_handler = 0;
+             }
+ 
+-            var loaded_handler = background.get_data<ulong> ("background-loaded-handler");
++            var loaded_handler = background_actor.get_data<ulong> ("background-loaded-handler");
+             if (loaded_handler != 0) {
+                 background.disconnect (loaded_handler);
+-                background.set_data<ulong> ("background-loaded-handler", 0);
++                background_actor.set_data<ulong> ("background-loaded-handler", 0);
+             }
+         });
+ 
+diff --git a/src/Dialogs/AccessDialog.vala b/src/Dialogs/AccessDialog.vala
+index 2e8048bb..73d28dd3 100644
+--- a/src/Dialogs/AccessDialog.vala
++++ b/src/Dialogs/AccessDialog.vala
+@@ -21,7 +21,7 @@ public class Gala.AccessDialog : Object {
+ 
+     [DBus (name = "org.freedesktop.impl.portal.Request")]
+     private interface Request : Object {
+-        public abstract void close () throws DBusError, IOError;
++        public abstract async void close () throws DBusError, IOError;
+     }
+ 
+     public signal void response (uint response);
+@@ -62,11 +62,12 @@ public class Gala.AccessDialog : Object {
+ 
+     [Signal (run = "first")]
+     public virtual signal void show () {
+-        if (portal == null) {
++        if (portal == null || path != null) {
+             return;
+         }
+ 
+         path = new ObjectPath (GALA_DIALOG_PATH + "/%i".printf (Random.int_range (0, int.MAX)));
++        var request_path = path;
+         string parent_handler = "";
+         var app_id = "";
+ 
+@@ -96,19 +97,38 @@ public class Gala.AccessDialog : Object {
+             try {
+                 ((AccessPortal) obj).access_dialog.end (res, out ret);
+             } catch (Error e) {
+-                warning (e.message);
++                if (path == request_path) {
++                    warning (e.message);
++                }
+                 ret = 2;
+             }
+ 
+-            on_response (ret);
++            if (path != request_path) {
++                return;
++            }
++
+             path = null;
++            on_response (ret);
+         });
+     }
+ 
+-    public void close () {
+-        try {
+-            Bus.get_proxy_sync<Request> (BusType.SESSION, PANTHEON_PORTAL_NAME, path).close ();
++    public void close (bool respond = true) {
++        if (path == null) {
++            return;
++        }
++
++        var request_path = path;
++        if (!respond) {
+             path = null;
++        }
++
++        close_request.begin (request_path);
++    }
++
++    protected virtual async void close_request (ObjectPath request_path) {
++        try {
++            var request = yield Bus.get_proxy<Request> (BusType.SESSION, PANTHEON_PORTAL_NAME, request_path);
++            yield request.close ();
+         } catch (Error e) {
+             warning (e.message);
+         }
+diff --git a/src/Dialogs/CloseDialog.vala b/src/Dialogs/CloseDialog.vala
+index 743d15ea..408014af 100644
+--- a/src/Dialogs/CloseDialog.vala
++++ b/src/Dialogs/CloseDialog.vala
+@@ -58,7 +58,7 @@ public class Gala.CloseDialog : AccessDialog, Meta.CloseDialog {
+         hidden_by_mutter = true;
+ 
+         if (path != null) {
+-            close ();
++            close (false);
+         }
+     }
+ 
+diff --git a/src/Dialogs/InhibitShortcutsDialog.vala b/src/Dialogs/InhibitShortcutsDialog.vala
+index 9fc2073e..d424876b 100644
+--- a/src/Dialogs/InhibitShortcutsDialog.vala
++++ b/src/Dialogs/InhibitShortcutsDialog.vala
+@@ -47,7 +47,7 @@ public class Gala.InhibitShortcutsDialog : AccessDialog, Meta.InhibitShortcutsDi
+ 
+     public void hide () {
+         if (path != null) {
+-            close ();
++            close (false);
+         }
+     }
+ 
+diff --git a/src/Misc/InputMethod.vala b/src/Misc/InputMethod.vala
+index 6fb2c755..81143c48 100644
+--- a/src/Misc/InputMethod.vala
++++ b/src/Misc/InputMethod.vala
+@@ -214,7 +214,7 @@ public class Gala.InputMethod : Clutter.InputMethod {
+         cursor_location = rect;
+     }
+ 
+-    public override void set_surrounding (string text, uint cursor_index, uint anchor_index) {
++    public override void set_surrounding (string? text, uint cursor_index, uint anchor_index) {
+         var update_caps = (surrounding_text == null) != (text == null);
+ 
+         surrounding_text = text;
+@@ -252,10 +252,11 @@ public class Gala.InputMethod : Clutter.InputMethod {
+             event.get_key_symbol (), event.get_key_code () - 8, state, -1, null,
+             (obj, res) => {
+                 try {
+-                    var handled = context.process_key_event_async_finish (res);
++                    var handled = ((IBus.InputContext) obj).process_key_event_async_finish (res);
+                     notify_key_event (event, handled);
+                 } catch (Error e) {
+                     warning ("Failed to process key event on IM: %s", e.message);
++                    notify_key_event (event, false);
+                 }
+             }
+         );
+diff --git a/src/Misc/WindowStateSaver.vala b/src/Misc/WindowStateSaver.vala
+index 3fb15fcc..4ff6d028 100644
+--- a/src/Misc/WindowStateSaver.vala
++++ b/src/Misc/WindowStateSaver.vala
+@@ -95,18 +95,23 @@ public class Gala.WindowStateSaver : GLib.Object {
+         }
+ 
+         var window_index = find_window_index (window, app_id);
+-        app_windows[app_id].insert_val (window_index, window);
++        if (window_index < app_windows[app_id].length) {
++            app_windows[app_id].data[window_index] = window;
++        } else {
++            app_windows[app_id].append_val (window);
++        }
+ 
+         Sqlite.Statement stmt;
+         const string SELECT_QUERY = "SELECT last_x, last_y, last_width, last_height FROM apps WHERE app_id = $app_id AND window_index = $window_index;";
+         var rc = db.prepare_v2 (SELECT_QUERY, SELECT_QUERY.length, out stmt);
+-        stmt.bind_text (stmt.bind_parameter_index ("$app_id"), app_id);
+-        stmt.bind_int (stmt.bind_parameter_index ("$window_index"), window_index);
+         if (rc != Sqlite.OK) {
+             critical ("Cannot query app information from database: %d, %s", rc, db.errmsg ());
+             return;
+         }
+ 
++        stmt.bind_text (stmt.bind_parameter_index ("$app_id"), app_id);
++        stmt.bind_int (stmt.bind_parameter_index ("$window_index"), window_index);
++
+         int cols = stmt.column_count ();
+         if (stmt.step () == Sqlite.ROW) {
+             int last_x = 0, last_y = 0, last_width = 0, last_height = 0;
+@@ -136,7 +141,7 @@ public class Gala.WindowStateSaver : GLib.Object {
+                 window.move_resize_frame (true, last_x, last_y, last_width, last_height);
+             }
+ 
+-            track_window (window, app_id);
++            track_window (window);
+             return;
+         }
+ 
+@@ -162,7 +167,7 @@ public class Gala.WindowStateSaver : GLib.Object {
+             return;
+         }
+ 
+-        track_window (window, app_id);
++        track_window (window);
+     }
+ 
+     public static void on_shutdown () {
+@@ -185,8 +190,20 @@ public class Gala.WindowStateSaver : GLib.Object {
+         return (double) area_in_bounds / position.area () * 100.0 >= REQUIRED_AREA_PERCENTAGE_IN_BOUNDS;
+     }
+ 
+-    private static void track_window (Meta.Window window, string app_id) {
+-        window.unmanaging.connect (save_window_state);
++    private static void track_window (Meta.Window window) {
++        window.unmanaging.connect (on_window_unmanaging);
++    }
++
++    private static void on_window_unmanaging (Meta.Window window) {
++        save_window_state (window);
++
++        var app_id = window_tracker.get_app_for_window (window).id;
++        if (app_id in app_windows) {
++            var window_index = find_window_index (window, app_id);
++            if (window_index < app_windows[app_id].length) {
++                app_windows[app_id].data[window_index] = null;
++            }
++        }
+     }
+ 
+     private static void save_window_state (Meta.Window window) {
+@@ -198,13 +215,6 @@ public class Gala.WindowStateSaver : GLib.Object {
+         }
+ 
+         var window_index = find_window_index (window, app_id);
+-        if (window_index < app_windows[app_id].length) {
+-            app_windows[app_id].remove_index (window_index);
+-        }
+-
+-        var value = null; // insert_val requires lvalue
+-        app_windows[app_id].insert_val (window_index, value);
+-
+         var frame_rect = window.get_frame_rect ();
+ 
+         Sqlite.Statement stmt;
+@@ -232,7 +242,9 @@ public class Gala.WindowStateSaver : GLib.Object {
+     private static void save_all_windows_state () {
+         foreach (unowned var windows in app_windows.get_values ()) {
+             foreach (var window in windows) {
+-                save_window_state (window);
++                if (window != null) {
++                    save_window_state (window);
++                }
+             }
+         }
+     }
+diff --git a/tests/meson.build b/tests/meson.build
+index 5d7a4230..067387a9 100644
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -4,3 +4,4 @@ common_test_sources = files(
+ )
+ 
+ subdir('lib')
++subdir('src')
+diff --git a/tests/src/ReliabilityTest.vala b/tests/src/ReliabilityTest.vala
+new file mode 100644
+index 00000000..df69418f
+--- /dev/null
++++ b/tests/src/ReliabilityTest.vala
+@@ -0,0 +1,324 @@
++/*
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++public class Gala.TestAccessDialog : AccessDialog {
++    public class PendingCall : Object {
++        public uint result;
++        public SourceFunc resume;
++    }
++
++    public class FakePortal : Object, AccessDialog.AccessPortal {
++        public Gee.ArrayList<PendingCall> calls = new Gee.ArrayList<PendingCall> ();
++
++        public async void access_dialog (ObjectPath request_path, string app_id, string window_handle,
++            string title, string sub_title, string body, HashTable<string, Variant> options, out uint response
++        ) throws IOError, DBusError {
++            var call = new PendingCall ();
++            call.resume = access_dialog.callback;
++            calls.add (call);
++            yield;
++            response = call.result;
++        }
++
++        public void complete (int index, uint response) {
++            var call = calls[index];
++            call.result = response;
++            call.resume ();
++        }
++    }
++
++    public int close_count;
++
++    public TestAccessDialog () {
++        Object (title: "Test", body: "Test", icon: "dialog-question", accept_label: "Allow", deny_label: "Deny");
++    }
++
++    public static FakePortal install_portal () {
++        var fake = new FakePortal ();
++        portal = fake;
++        return fake;
++    }
++
++    protected override async void close_request (ObjectPath request_path) {
++        close_count++;
++    }
++}
++
++public class Gala.ReliabilityTest : MutterTestCase {
++    public static string executable_path;
++
++    protected override bool fatal_log_handler (string? domain, LogLevelFlags level, string message) {
++        if (domain == "libmutter" && message == "There is no colord server available") {
++            return false;
++        }
++
++        return base.fatal_log_handler (domain, level, message);
++    }
++
++    construct {
++        add_test ("Hidden portal requests ignore late responses", test_hidden_dialog);
++        add_test ("Old portal requests cannot complete a new dialog", test_reopened_dialog);
++        add_test ("Response handlers can reopen a dialog", test_reentrant_dialog);
++        add_test ("Display timeout close preserves its response", test_timeout_dialog);
++        add_test ("Showing an active dialog does not duplicate its request", test_duplicate_dialog);
++        add_test ("Background listeners belong to each actor", test_background_listeners);
++        add_test ("Window snapshots preserve live slots", test_window_snapshots);
++        add_test ("Input methods accept cleared surrounding text", test_cleared_surrounding_text);
++    }
++
++    private void test_hidden_dialog () {
++        var portal = TestAccessDialog.install_portal ();
++        var dialog = new TestAccessDialog ();
++        var responses = 0;
++        dialog.response.connect (() => responses++);
++        dialog.show ();
++        dialog.close (false);
++        portal.complete (0, 0);
++        assert_cmpint (dialog.close_count, EQ, 1);
++        assert_cmpint (responses, EQ, 0);
++    }
++
++    private void test_reopened_dialog () {
++        var portal = TestAccessDialog.install_portal ();
++        var dialog = new TestAccessDialog ();
++        var responses = 0;
++        dialog.response.connect (() => responses++);
++        dialog.show ();
++        dialog.close (false);
++        dialog.show ();
++        portal.complete (0, 0);
++        assert_cmpint (responses, EQ, 0);
++        portal.complete (1, 1);
++        assert_cmpint (responses, EQ, 1);
++    }
++
++    private void test_reentrant_dialog () {
++        var portal = TestAccessDialog.install_portal ();
++        var dialog = new TestAccessDialog ();
++        var responses = 0;
++        dialog.response.connect (() => {
++            if (++responses == 1) {
++                dialog.show ();
++            }
++        });
++        dialog.show ();
++        portal.complete (0, 0);
++        assert_cmpint (portal.calls.size, EQ, 2);
++        portal.complete (1, 0);
++        assert_cmpint (responses, EQ, 2);
++    }
++
++    private void test_timeout_dialog () {
++        var portal = TestAccessDialog.install_portal ();
++        var dialog = new TestAccessDialog ();
++        var response = uint.MAX;
++        dialog.response.connect ((result) => response = result);
++        dialog.close ();
++        assert_cmpint (dialog.close_count, EQ, 0);
++        dialog.show ();
++        dialog.close ();
++        portal.complete (0, 2);
++        assert_cmpuint (response, EQ, 2);
++    }
++
++    private void test_duplicate_dialog () {
++        var portal = TestAccessDialog.install_portal ();
++        var dialog = new TestAccessDialog ();
++        dialog.show ();
++        dialog.show ();
++        assert_cmpint (portal.calls.size, EQ, 1);
++        portal.complete (0, 0);
++    }
++
++    private void test_background_listeners () {
++        var display = context.get_display ();
++        var cache = BackgroundCache.get_default ();
++        var source = cache.get_background_source (display);
++        var filename = Path.build_filename (Environment.get_user_data_dir (), "gala-background-test.svg");
++        try {
++            FileUtils.set_contents (filename,
++                "<svg xmlns='http://www.w3.org/2000/svg' width='32' height='32'><rect width='32' height='32' fill='red'/></svg>");
++        } catch (Error e) {
++            assert_no_error (e);
++        }
++
++        source.gnome_background_settings.set_string ("picture-uri", File.new_for_path (filename).get_uri ());
++        source.gnome_background_settings.set_string ("picture-uri-dark", File.new_for_path (filename).get_uri ());
++        var background = source.get_background (0);
++        assert_false (background.is_loaded);
++
++        var first = new BackgroundManager (display, 0);
++        var second = new BackgroundManager (display, 0);
++        var changes = 0;
++        second.changed.connect (() => changes++);
++        first.destroy ();
++        background.loaded ();
++        assert_cmpint (changes, EQ, 1);
++        assert_nonnull (second.newest_background_actor);
++        second.destroy ();
++        cache.release_background_source ();
++        FileUtils.unlink (filename);
++    }
++
++    private delegate bool Condition ();
++
++    private void test_cleared_surrounding_text () {
++        var input = new InputMethod (context.get_display ());
++        input.set_surrounding ("example", 3, 3);
++        input.set_surrounding (null, 0, 0);
++    }
++
++    private void wait_until (Condition condition) {
++        var deadline = get_monotonic_time () + 5 * TimeSpan.SECOND;
++        var tick = Timeout.add (10, () => Source.CONTINUE);
++        while (!condition ()) {
++            assert_true (get_monotonic_time () < deadline);
++            MainContext.default ().iteration (true);
++        }
++        Source.remove (tick);
++    }
++
++    private void test_window_snapshots () {
++        Subprocess client;
++        try {
++            client = new Subprocess (SubprocessFlags.STDIN_PIPE, executable_path, "--window-client");
++        } catch (Error e) {
++            assert_no_error (e);
++            return;
++        }
++
++        var display = context.get_display ();
++        wait_until (() => {
++            var windows = display.list_all_windows ();
++            foreach (var window in windows) {
++                if (window.get_gtk_application_id () != "io.elementary.GalaReliability") {
++                    return false;
++                }
++            }
++            return windows.length () == 2;
++        });
++        var tracker = new WindowTracker ();
++        wait_until (() => AppSystem.get_default ().lookup_app ("io.elementary.GalaReliability.desktop") != null);
++        WindowStateSaver.init (tracker);
++        var initial_windows = display.list_all_windows ();
++        foreach (var window in initial_windows) {
++            assert_true (tracker.get_app_for_window (window).id == "io.elementary.GalaReliability.desktop");
++            WindowStateSaver.on_map (window);
++        }
++
++        WindowStateSaver.on_shutdown ();
++        WindowStateSaver.on_shutdown ();
++
++        try {
++            var input = new DataOutputStream (client.get_stdin_pipe ());
++            input.put_string ("close\n");
++            input.flush ();
++            Test.message ("Waiting for the first window to close");
++            wait_until (() => display.list_all_windows ().length () == 1);
++
++            var remaining = display.list_all_windows ().data;
++            var remaining_index = initial_windows.index (remaining);
++            remaining.move_frame (true, 120, 100);
++            var expected_x = remaining.get_frame_rect ().x;
++            WindowStateSaver.on_shutdown ();
++
++            Sqlite.Database database;
++            var path = Path.build_filename (Environment.get_user_data_dir (), "io.elementary.gala", "windowstate.db");
++            assert_cmpint (Sqlite.Database.open (path, out database), EQ, Sqlite.OK);
++            Sqlite.Statement statement;
++            var query = "SELECT last_x FROM apps WHERE window_index = %d".printf (remaining_index);
++            assert_cmpint (database.prepare_v2 (query, -1, out statement), EQ, Sqlite.OK);
++            assert_cmpint (statement.step (), EQ, Sqlite.ROW);
++            assert_cmpint (statement.column_int (0), EQ, expected_x);
++            statement.reset ();
++
++            input.put_string ("new\n");
++            input.flush ();
++            Test.message ("Waiting for a replacement window");
++            wait_until (() => display.list_all_windows ().length () == 2);
++            foreach (var window in display.list_all_windows ()) {
++                if (window != remaining) {
++                    WindowStateSaver.on_map (window);
++                }
++            }
++            remaining.move_frame (true, 240, 100);
++            expected_x = remaining.get_frame_rect ().x;
++            WindowStateSaver.on_shutdown ();
++            assert_cmpint (database.prepare_v2 ("SELECT COUNT(*) FROM apps", -1, out statement), EQ, Sqlite.OK);
++            assert_cmpint (statement.step (), EQ, Sqlite.ROW);
++            assert_cmpint (statement.column_int (0), EQ, 2);
++            assert_cmpint (database.prepare_v2 (query, -1, out statement), EQ, Sqlite.OK);
++            assert_cmpint (statement.step (), EQ, Sqlite.ROW);
++            assert_cmpint (statement.column_int (0), EQ, expected_x);
++            statement.reset ();
++
++            input.put_string ("quit\n");
++            input.flush ();
++            Test.message ("Waiting for the client to exit");
++            wait_until (() => display.list_all_windows ().length () == 0);
++            assert_true (client.wait_check ());
++            WindowStateSaver.on_shutdown ();
++        } catch (Error e) {
++            client.force_exit ();
++            assert_no_error (e);
++        }
++    }
++}
++
++public int main (string[] args) {
++    if (args.length > 1 && args[1] == "--window-client") {
++        var app = new Gtk.Application ("io.elementary.GalaReliability", ApplicationFlags.NON_UNIQUE);
++        Gtk.Window[] windows = {};
++        app.activate.connect (() => {
++            for (int i = 0; i < 2; i++) {
++                var window = new Gtk.ApplicationWindow (app) { default_width = 320, default_height = 240 };
++                windows += window;
++                window.present ();
++            }
++
++            var input = new IOChannel.unix_new (0);
++            input.add_watch (IOCondition.IN, (channel, condition) => {
++                string command;
++                try {
++                    channel.read_line (out command, null, null);
++                } catch (Error e) {
++                    assert_no_error (e);
++                    return Source.REMOVE;
++                }
++                if (command == "close\n") {
++                    windows[0].destroy ();
++                } else if (command == "new\n") {
++                    var window = new Gtk.ApplicationWindow (app) { default_width = 400, default_height = 240 };
++                    windows += window;
++                    window.present ();
++                } else {
++                    app.quit ();
++                    return Source.REMOVE;
++                }
++                return Source.CONTINUE;
++            });
++        });
++        return app.run ({args[0]});
++    }
++
++    try {
++        var data_dir = DirUtils.make_tmp ("gala-reliability-XXXXXX");
++        Environment.set_variable ("XDG_DATA_HOME", data_dir, true);
++        var applications = Path.build_filename (data_dir, "applications");
++        DirUtils.create_with_parents (applications, 0700);
++        FileUtils.set_contents (Path.build_filename (applications, "io.elementary.GalaReliability.desktop"),
++            "[Desktop Entry]\nType=Application\nName=Gala Reliability\nExec=true\n");
++    } catch (Error e) {
++        assert_no_error (e);
++    }
++    Environment.set_variable ("WAYLAND_DISPLAY", "wayland-1", true);
++    Environment.set_variable ("GDK_BACKEND", "wayland", true);
++    Environment.set_variable ("GDK_DEBUG", "no-portals", true);
++    Environment.set_variable ("GIO_USE_VFS", "local", true);
++    Environment.set_variable ("GTK_A11Y", "none", true);
++    Gala.ReliabilityTest.executable_path = args[0];
++    typeof (Gala.Utils).class_ref ();
++    var tests = new Gala.ReliabilityTest ();
++    return tests.run (args);
++}
+diff --git a/tests/src/meson.build b/tests/src/meson.build
+new file mode 100644
+index 00000000..f1308dc4
+--- /dev/null
++++ b/tests/src/meson.build
+@@ -0,0 +1,18 @@
++reliability_sources = []
++foreach source : gala_bin_sources
++    if not source.full_path().endswith('/src/Main.vala')
++        reliability_sources += source
++    endif
++endforeach
++
++reliability_test = executable(
++    'gala-reliability-tests',
++    common_test_sources,
++    reliability_sources,
++    config_header,
++    'ReliabilityTest.vala',
++    dependencies: [gala_dep, gala_base_dep, pantheon_desktop_shell_dep],
++    install: false,
++)
++
++test('ReliabilityTest', reliability_test, suite: ['Gala', 'Gala/src'], is_parallel: false)
+diff --git a/vapi/Clutter-14.metadata b/vapi/Clutter-14.metadata
+index 21cb052e..7194d8bf 100644
+--- a/vapi/Clutter-14.metadata
++++ b/vapi/Clutter-14.metadata
+@@ -153,3 +153,5 @@ KEY_* skip=false name="KEY_(.+)" type="uint" parent="Clutter.Key"
+ BUTTON_* skip=false name="BUTTON_(.+)" type="uint32" parent="Clutter.Button"
+ EVENT_STOP skip=false type="bool"
+ EVENT_PROPAGATE skip=false type="bool"
++
++InputMethod.set_surrounding.text nullable
+diff --git a/vapi/Clutter-15.metadata b/vapi/Clutter-15.metadata
+index 97a429d4..08f941d5 100644
+--- a/vapi/Clutter-15.metadata
++++ b/vapi/Clutter-15.metadata
+@@ -137,3 +137,5 @@ KEY_* skip=false name="KEY_(.+)" type="uint" parent="Clutter.Key"
+ BUTTON_* skip=false name="BUTTON_(.+)" type="uint32" parent="Clutter.Button"
+ EVENT_STOP skip=false type="bool"
+ EVENT_PROPAGATE skip=false type="bool"
++
++InputMethod.set_surrounding.text nullable
+diff --git a/vapi/Clutter-16.metadata b/vapi/Clutter-16.metadata
+index f7f42051..725d2e50 100644
+--- a/vapi/Clutter-16.metadata
++++ b/vapi/Clutter-16.metadata
+@@ -143,3 +143,5 @@ KEY_* skip=false name="KEY_(.+)" type="uint" parent="Clutter.Key"
+ BUTTON_* skip=false name="BUTTON_(.+)" type="uint32" parent="Clutter.Button"
+ EVENT_STOP skip=false type="bool"
+ EVENT_PROPAGATE skip=false type="bool"
++
++InputMethod.set_surrounding.text nullable
+diff --git a/vapi/Clutter-17.metadata b/vapi/Clutter-17.metadata
+index 8c22eeeb..6addd39c 100644
+--- a/vapi/Clutter-17.metadata
++++ b/vapi/Clutter-17.metadata
+@@ -144,3 +144,5 @@ KEY_* skip=false name="KEY_(.+)" type="uint" parent="Clutter.Key"
+ BUTTON_* skip=false name="BUTTON_(.+)" type="uint32" parent="Clutter.Button"
+ EVENT_STOP skip=false type="bool"
+ EVENT_PROPAGATE skip=false type="bool"
++
++InputMethod.set_surrounding.text nullable
+diff --git a/vapi/Clutter-18.metadata b/vapi/Clutter-18.metadata
+index 8c22eeeb..6addd39c 100644
+--- a/vapi/Clutter-18.metadata
++++ b/vapi/Clutter-18.metadata
+@@ -144,3 +144,5 @@ KEY_* skip=false name="KEY_(.+)" type="uint" parent="Clutter.Key"
+ BUTTON_* skip=false name="BUTTON_(.+)" type="uint32" parent="Clutter.Button"
+ EVENT_STOP skip=false type="bool"
+ EVENT_PROPAGATE skip=false type="bool"
++
++InputMethod.set_surrounding.text nullable
+diff --git a/vapi/mutter-clutter.vapi b/vapi/mutter-clutter.vapi
+index cf652deb..e9b43cb8 100644
+--- a/vapi/mutter-clutter.vapi
++++ b/vapi/mutter-clutter.vapi
+@@ -6515,7 +6515,7 @@ namespace Clutter {
+ 		public void set_input_panel_state (Clutter.InputPanelState state);
+ 		public void set_preedit_text (string? preedit, uint cursor, uint anchor, Clutter.PreeditResetMode mode);
+ 		[NoWrapper]
+-		public virtual void set_surrounding (string text, uint cursor, uint anchor);
++		public virtual void set_surrounding (string? text, uint cursor, uint anchor);
+ 		[NoWrapper]
+ 		public virtual void update_content_hints (Clutter.InputContentHintFlags hint);
+ 		[NoWrapper]

@@ -1,0 +1,182 @@
+From 8d0b7dd9c27d05a4e5e3d0e6eae39b8325bc5286 Mon Sep 17 00:00:00 2001
+From: visrosa <vivian.rosav@gmail.com>
+Date: Fri, 23 Oct 2026 06:45:55 -0300
+Subject: [PATCH] fix(dialogs): finish timed out and unavailable portal
+ requests locally
+
+---
+ src/Dialogs/AccessDialog.vala  | 30 +++++++++++++---
+ tests/src/ReliabilityTest.vala | 65 ++++++++++++++++++++++++++++++++--
+ 2 files changed, 89 insertions(+), 6 deletions(-)
+
+diff --git a/src/Dialogs/AccessDialog.vala b/src/Dialogs/AccessDialog.vala
+index 73d28dd3..6930bc0e 100644
+--- a/src/Dialogs/AccessDialog.vala
++++ b/src/Dialogs/AccessDialog.vala
+@@ -40,6 +40,7 @@ public class Gala.AccessDialog : Object {
+ 
+     protected static AccessPortal? portal = null;
+     protected ObjectPath? path = null;
++    private bool request_sent;
+ 
+     public static void watch_portal () {
+         Bus.watch_name (BusType.SESSION, PANTHEON_PORTAL_NAME, BusNameWatcherFlags.NONE,
+@@ -62,12 +63,24 @@ public class Gala.AccessDialog : Object {
+ 
+     [Signal (run = "first")]
+     public virtual signal void show () {
+-        if (portal == null || path != null) {
++        if (path != null) {
+             return;
+         }
+ 
+         path = new ObjectPath (GALA_DIALOG_PATH + "/%i".printf (Random.int_range (0, int.MAX)));
+         var request_path = path;
++        if (portal == null) {
++            // Show handlers must finish installing their timeout before the response.
++            Idle.add (() => {
++                if (path == request_path) {
++                    path = null;
++                    on_response (2);
++                }
++                return Source.REMOVE;
++            });
++            return;
++        }
++
+         string parent_handler = "";
+         var app_id = "";
+ 
+@@ -91,6 +104,7 @@ public class Gala.AccessDialog : Object {
+             options["destructive"] = true;
+         }
+ 
++        request_sent = true;
+         portal.access_dialog.begin (path, app_id, parent_handler, title, body, "", options, (obj, res) => {
+             uint ret;
+ 
+@@ -108,6 +122,7 @@ public class Gala.AccessDialog : Object {
+             }
+ 
+             path = null;
++            request_sent = false;
+             on_response (ret);
+         });
+     }
+@@ -118,11 +133,18 @@ public class Gala.AccessDialog : Object {
+         }
+ 
+         var request_path = path;
+-        if (!respond) {
+-            path = null;
++        var close_remote = request_sent;
++        path = null;
++        request_sent = false;
++
++        if (close_remote) {
++            close_request.begin (request_path);
+         }
+ 
+-        close_request.begin (request_path);
++        // Display rollback must not depend on a responsive portal service.
++        if (respond) {
++            on_response (2);
++        }
+     }
+ 
+     protected virtual async void close_request (ObjectPath request_path) {
+diff --git a/tests/src/ReliabilityTest.vala b/tests/src/ReliabilityTest.vala
+index 220959f3..3db54100 100644
+--- a/tests/src/ReliabilityTest.vala
++++ b/tests/src/ReliabilityTest.vala
+@@ -40,6 +40,10 @@ public class Gala.TestAccessDialog : AccessDialog {
+         return fake;
+     }
+ 
++    public static void remove_portal () {
++        portal = null;
++    }
++
+     protected override async void close_request (ObjectPath request_path) {
+         close_count++;
+     }
+@@ -66,6 +70,9 @@ public class Gala.ReliabilityTest : MutterTestCase {
+         add_test ("Old portal requests cannot complete a new dialog", test_reopened_dialog);
+         add_test ("Response handlers can reopen a dialog", test_reentrant_dialog);
+         add_test ("Display timeout close preserves its response", test_timeout_dialog);
++        add_test ("Missing portals reject requests after show handlers", test_missing_portal);
++        add_test ("Hidden requests without a portal stay silent", test_missing_portal_hidden);
++        add_test ("Close responses can open a new request", test_reentrant_close);
+         add_test ("Showing an active dialog does not duplicate its request", test_duplicate_dialog);
+         add_test ("Background listeners belong to each actor", test_background_listeners);
+         add_test ("Window snapshots preserve live slots", test_window_snapshots);
+@@ -121,13 +128,67 @@ public class Gala.ReliabilityTest : MutterTestCase {
+         var portal = TestAccessDialog.install_portal ();
+         var dialog = new TestAccessDialog ();
+         var response = uint.MAX;
+-        dialog.response.connect ((result) => response = result);
++        var responses = 0;
++        dialog.response.connect ((result) => {
++            response = result;
++            responses++;
++        });
+         dialog.close ();
+         assert_cmpint (dialog.close_count, EQ, 0);
+         dialog.show ();
+         dialog.close ();
+-        portal.complete (0, 2);
+         assert_cmpuint (response, EQ, 2);
++        portal.complete (0, 0);
++        assert_cmpuint (response, EQ, 2);
++        assert_cmpint (responses, EQ, 1);
++    }
++
++    private void test_missing_portal () {
++        TestAccessDialog.remove_portal ();
++        var dialog = new TestAccessDialog ();
++        var shown = false;
++        var response = uint.MAX;
++        dialog.show.connect (() => shown = true);
++        dialog.response.connect ((result) => {
++            assert_true (shown);
++            response = result;
++        });
++        dialog.show ();
++        assert_cmpuint (response, EQ, uint.MAX);
++        wait_until (() => response == 2);
++        assert_cmpint (dialog.close_count, EQ, 0);
++    }
++
++    private void test_missing_portal_hidden () {
++        TestAccessDialog.remove_portal ();
++        var dialog = new TestAccessDialog ();
++        var responses = 0;
++        dialog.response.connect (() => responses++);
++        dialog.show ();
++        dialog.close (false);
++        var idle_ran = false;
++        Idle.add_once (() => idle_ran = true);
++        wait_until (() => idle_ran);
++        assert_cmpint (responses, EQ, 0);
++        assert_cmpint (dialog.close_count, EQ, 0);
++    }
++
++    private void test_reentrant_close () {
++        var portal = TestAccessDialog.install_portal ();
++        var dialog = new TestAccessDialog ();
++        var responses = 0;
++        dialog.response.connect (() => {
++            if (++responses == 1) {
++                dialog.show ();
++            }
++        });
++        dialog.show ();
++        dialog.close ();
++        assert_cmpint (portal.calls.size, EQ, 2);
++        portal.complete (0, 0);
++        assert_cmpint (responses, EQ, 1);
++        portal.complete (1, 0);
++        assert_cmpint (responses, EQ, 2);
+     }
+ 
+     private void test_duplicate_dialog () {

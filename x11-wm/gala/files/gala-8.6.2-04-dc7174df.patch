@@ -1,0 +1,264 @@
+From dc7174dfdf996833da2d3e3cb9b5a88d49e89a59 Mon Sep 17 00:00:00 2001
+From: visrosa <vivian.rosav@gmail.com>
+Date: Fri, 23 Oct 2026 03:15:28 -0300
+Subject: [PATCH] fix(x11): preserve complete input regions across pass-through
+
+---
+ lib/Utils.vala                 | 28 +++++++++++++++----------
+ lib/X11InputRegion.vala        | 37 ++++++++++++++++++++++++++++++++++
+ lib/meson.build                |  3 +++
+ tests/meson.build              |  1 +
+ tests/x11/InputRegionTest.vala | 37 ++++++++++++++++++++++++++++++++++
+ tests/x11/meson.build          | 16 +++++++++++++++
+ tests/x11/run-test.py          | 30 +++++++++++++++++++++++++++
+ vapi/xfixes-4.0.vapi           |  4 ++--
+ 8 files changed, 143 insertions(+), 13 deletions(-)
+ create mode 100644 lib/X11InputRegion.vala
+ create mode 100644 tests/x11/InputRegionTest.vala
+ create mode 100644 tests/x11/meson.build
+ create mode 100755 tests/x11/run-test.py
+
+diff --git a/lib/Utils.vala b/lib/Utils.vala
+index 10ce2f4a..b884db1a 100644
+--- a/lib/Utils.vala
++++ b/lib/Utils.vala
+@@ -269,23 +269,22 @@ namespace Gala {
+             );
+         }
+ 
+-        private static HashTable<Meta.Window, X.Rectangle?> regions = new HashTable<Meta.Window, X.Rectangle?> (null, null);
++        private static HashTable<Meta.Window, X11InputRegion> regions = new HashTable<Meta.Window, X11InputRegion> (null, null);
+ 
+         public static void x11_set_window_pass_through (Meta.Window window) {
++            if (window in regions) {
++                return;
++            }
++
+             unowned var x11_display = window.display.get_x11_display ();
+ 
+             var x_window = x11_display.lookup_xwindow (window);
+             unowned var xdisplay = x11_display.get_xdisplay ();
+ 
+-            int count, ordering;
+-            regions[window] = X.Shape.get_rectangles (xdisplay, x_window, 2, out count, out ordering)[0];
+-
+-            X.Xrectangle rect = {};
+-            var region = X.Fixes.create_region (xdisplay, {rect});
+-
+-            X.Fixes.set_window_shape_region (xdisplay, x_window, 2, 0, 0, region);
+-
+-            X.Fixes.destroy_region (xdisplay, region);
++            var region = new X11InputRegion (xdisplay, x_window);
++            regions[window] = region;
++            window.unmanaging.connect (x11_release_saved_region);
++            region.make_pass_through ();
+         }
+ 
+         public static void x11_unset_window_pass_through (Meta.Window window, bool restore_previous_region) {
+@@ -301,11 +300,18 @@ namespace Gala {
+                     return;
+                 }
+ 
+-                X.Shape.combine_rectangles (xdisplay, x_window, 2, 0, 0, { region }, 0, 3);
++                region.restore ();
+             } else {
+                 X.Fixes.set_window_shape_region (xdisplay, x_window, 2, 0, 0, (X.XserverRegion) 0);
+             }
+ 
++            if (window in regions) {
++                window.unmanaging.disconnect (x11_release_saved_region);
++                x11_release_saved_region (window);
++            }
++        }
++
++        private static void x11_release_saved_region (Meta.Window window) {
+             regions.remove (window);
+         }
+ 
+diff --git a/lib/X11InputRegion.vala b/lib/X11InputRegion.vala
+new file mode 100644
+index 00000000..5e092573
+--- /dev/null
++++ b/lib/X11InputRegion.vala
+@@ -0,0 +1,37 @@
++/*
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++internal class Gala.X11InputRegion : Object {
++    private const int SHAPE_INPUT = 2;
++
++    private unowned X.Display display;
++    private X.Window window;
++    private X.XserverRegion region;
++
++    public X11InputRegion (X.Display display, X.Window window) {
++        this.display = display;
++        this.window = window;
++        int count, ordering;
++        // XFixesCreateRegionFromWindow does not support ShapeInput.
++        var rectangles = X.Shape.get_rectangles (display, window, SHAPE_INPUT, out count, out ordering);
++        unowned X.Xrectangle[] snapshot = (X.Xrectangle[]) rectangles;
++        snapshot.length = count;
++        region = X.Fixes.create_region (display, snapshot);
++        X.free (rectangles);
++    }
++
++    ~X11InputRegion () {
++        X.Fixes.destroy_region (display, region);
++    }
++
++    public void make_pass_through () {
++        var empty = X.Fixes.create_region (display, {});
++        X.Fixes.set_window_shape_region (display, window, SHAPE_INPUT, 0, 0, empty);
++        X.Fixes.destroy_region (display, empty);
++    }
++
++    public void restore () {
++        X.Fixes.set_window_shape_region (display, window, SHAPE_INPUT, 0, 0, region);
++    }
++}
+diff --git a/lib/meson.build b/lib/meson.build
+index 11821b0a..3468364f 100644
+--- a/lib/meson.build
++++ b/lib/meson.build
+@@ -1,3 +1,5 @@
++x11_input_region_sources = files('X11InputRegion.vala')
++
+ gala_lib_sources = files(
+     'BackgroundManager.vala',
+     'CommonEnums.vala',
+@@ -48,6 +50,7 @@ gala_lib_sources = files(
+     'Widgets/Widget.vala',
+     'Widgets/WindowIcon.vala'
+ )
++gala_lib_sources += x11_input_region_sources
+ 
+ gala_resources = gnome.compile_resources(
+     'gala-resources',
+diff --git a/tests/meson.build b/tests/meson.build
+index 067387a9..23786849 100644
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -5,3 +5,4 @@ common_test_sources = files(
+ 
+ subdir('lib')
+ subdir('src')
++subdir('x11')
+diff --git a/tests/x11/InputRegionTest.vala b/tests/x11/InputRegionTest.vala
+new file mode 100644
+index 00000000..4997b5d5
+--- /dev/null
++++ b/tests/x11/InputRegionTest.vala
+@@ -0,0 +1,37 @@
++/*
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++private void test_region (X.Xrectangle[] rectangles) {
++    var display = new X.Display ();
++    assert_nonnull (display);
++    var window = X.create_simple_window (display, display.default_root_window (), 0, 0, 100, 100, 0, 0, 0);
++    X.Shape.combine_rectangles (display, window, 2, 0, 0, rectangles, 0, 0);
++    var saved = new Gala.X11InputRegion (display, window);
++    saved.make_pass_through ();
++    saved.make_pass_through ();
++
++    int count, ordering;
++    var actual = X.Shape.get_rectangles (display, window, 2, out count, out ordering);
++    assert_cmpint (count, EQ, 0);
++    X.free (actual);
++
++    saved.restore ();
++    actual = X.Shape.get_rectangles (display, window, 2, out count, out ordering);
++    assert_cmpint (count, EQ, rectangles.length);
++    for (int i = 0; i < count; i++) {
++        assert_cmpint (actual[i].x, EQ, rectangles[i].x);
++        assert_cmpint (actual[i].y, EQ, rectangles[i].y);
++        assert_cmpuint (actual[i].width, EQ, rectangles[i].width);
++        assert_cmpuint (actual[i].height, EQ, rectangles[i].height);
++    }
++    X.free (actual);
++    saved = null;
++}
++
++public int main (string[] args) {
++    Test.init (ref args);
++    Test.add_func ("/InputRegion/empty", () => test_region ({}));
++    Test.add_func ("/InputRegion/disjoint", () => test_region ({{0, 0, 10, 10}, {40, 40, 20, 20}}));
++    return Test.run ();
++}
+diff --git a/tests/x11/meson.build b/tests/x11/meson.build
+new file mode 100644
+index 00000000..25e94667
+--- /dev/null
++++ b/tests/x11/meson.build
+@@ -0,0 +1,16 @@
++xvfb = find_program('Xvfb', required: false)
++if xvfb.found()
++    x11_region_test = executable(
++        'gala-x11-region-test',
++        x11_input_region_sources,
++        'InputRegionTest.vala',
++        dependencies: [
++            dependency('x11'), cc.find_library('Xfixes'), cc.find_library('Xext'),
++            glib_dep, gobject_dep,
++            vala.find_library('xfixes-4.0', dirs: vapi_dir),
++        ],
++        install: false,
++    )
++    test('X11InputRegionTest', find_program('run-test.py'),
++        args: [xvfb.full_path(), x11_region_test], suite: ['Gala', 'Gala/x11'])
++endif
+diff --git a/tests/x11/run-test.py b/tests/x11/run-test.py
+new file mode 100755
+index 00000000..128b530f
+--- /dev/null
++++ b/tests/x11/run-test.py
+@@ -0,0 +1,30 @@
++#!/usr/bin/env python3
++"""Give the X11 region test a private, headless server on an unused display."""
++
++import os
++import select
++import subprocess
++import sys
++
++server = subprocess.Popen(
++    [sys.argv[1], "-displayfd", "1", "-screen", "0", "128x128x24", "-nolisten", "tcp", "-extension", "GLX"],
++    stdout=subprocess.PIPE,
++    text=True,
++)
++try:
++    if not select.select([server.stdout], [], [], 5)[0]:
++        raise RuntimeError("Headless X server did not become ready")
++    display = server.stdout.readline().strip()
++    if not display.isdigit():
++        raise RuntimeError("Headless X server did not select a display")
++    environment = os.environ.copy()
++    environment["DISPLAY"] = f":{display}"
++    environment.pop("WAYLAND_DISPLAY", None)
++    sys.exit(subprocess.call(sys.argv[2:], env=environment))
++finally:
++    server.terminate()
++    try:
++        server.wait(timeout=5)
++    except subprocess.TimeoutExpired:
++        server.kill()
++        server.wait()
+diff --git a/vapi/xfixes-4.0.vapi b/vapi/xfixes-4.0.vapi
+index 6428bfd5..bb5e0d99 100644
+--- a/vapi/xfixes-4.0.vapi
++++ b/vapi/xfixes-4.0.vapi
+@@ -15,9 +15,9 @@ namespace X {
+ 	}
+ 		namespace Shape {
+ 		[CCode (cheader_filename = "X11/extensions/shape.h", cname = "XShapeGetRectangles")]
+-		public static X.Rectangle* get_rectangles (X.Display display, X.Window win, int kind, out int count, out int ordering);
++		public static X.Xrectangle* get_rectangles (X.Display display, X.Window win, int kind, out int count, out int ordering);
+ 		[CCode (cheader_filename = "X11/extensions/shape.h", cname = "XShapeCombineRectangles")]
+-		public static void combine_rectangles (X.Display display, X.Window win, int kind, int x, int y, [CCode (array_length_cname = "count", type = "XRectangle*")] X.Rectangle[] rectangles, int op, int ordering);
++		public static void combine_rectangles (X.Display display, X.Window win, int kind, int x, int y, [CCode (array_length_cname = "count", type = "XRectangle*")] X.Xrectangle[] rectangles, int op, int ordering);
+ 	}
+ 	[SimpleType]
+ 	[CCode (cheader_filename = "X11/extensions/Xfixes.h", cname = "XserverRegion", has_type_id = false)]
