@@ -42,6 +42,9 @@ src_prepare() {
 	eapply_user
 	vala_setup
 
+	# The former local mutter47.patch (Cogl.Color.from_string "#000" in place of
+	# "black") is dropped: upstream shipped this PR without it. If the greeter
+	# background renders wrong on mutter 50, restore that change first.
 	# Upstream elementary/greeter PR #867 (merge 5678e1c8): mutter 50 / libmutter-18
 	eapply "${FILESDIR}/mutter50-upstream-5678e1c8.patch"
 }
