@@ -17,6 +17,10 @@ LICENSE="GPL-3"
 SLOT="0"
 KEYWORDS="amd64"
 
+# mutter < 50: mutter 50 dropped X11 mode. LightDM still starts an X server,
+# so the greeter compositor fails with EBUSY on the GPU ("No GPUs found").
+# Upstream elementary/greeter PR #867 only adds build support. Lift this
+# once the greeter runs on mutter 50 under LightDM.
 RDEPEND="
 	dev-libs/glib:2
 	<dev-libs/granite-7:0
@@ -28,7 +32,7 @@ RDEPEND="
 	x11-libs/gtk+:3
 	x11-misc/lightdm[introspection,vala]
 	>=x11-wm/mutter-46:0=
-	<x11-wm/mutter-51:0
+	<x11-wm/mutter-50:0
 "
 DEPEND="${RDEPEND}"
 BDEPEND="
@@ -42,9 +46,5 @@ src_prepare() {
 	eapply_user
 	vala_setup
 
-	# The former local mutter47.patch (Cogl.Color.from_string "#000" in place of
-	# "black") is dropped: upstream shipped this PR without it. If the greeter
-	# background renders wrong on mutter 50, restore that change first.
-	# Upstream elementary/greeter PR #867 (merge 5678e1c8): mutter 50 / libmutter-18
-	eapply "${FILESDIR}/mutter50-upstream-5678e1c8.patch"
+	eapply "${FILESDIR}/mutter47.patch"
 }
