@@ -1,5 +1,7 @@
 # Copyright 2021 Gentoo Authors
 # Distributed under the terms of the GNU General Public License v2
+# AI disclosure: This ebuild was adapted with AI assistance.
+# Fork-only: exclude this file from upstream pull requests.
 
 EAPI=8
 
@@ -25,7 +27,8 @@ RDEPEND="
 	x11-libs/gdk-pixbuf:2
 	x11-libs/gtk+:3
 	x11-misc/lightdm[introspection,vala]
-	x11-wm/mutter
+	>=x11-wm/mutter-46:0=
+	<x11-wm/mutter-51:0
 "
 DEPEND="${RDEPEND}"
 BDEPEND="
@@ -39,5 +42,6 @@ src_prepare() {
 	eapply_user
 	vala_setup
 
-	eapply "${FILESDIR}/mutter47.patch"
+	# Upstream elementary/greeter PR #867 (merge 5678e1c8): mutter 50 / libmutter-18
+	eapply "${FILESDIR}/mutter50-upstream-5678e1c8.patch"
 }
