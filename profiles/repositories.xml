@@ -2,7 +2,7 @@
 <!DOCTYPE repositories SYSTEM "/dtd/repositories.dtd">
 <repositories xmlns="" version="1.0">
   <repo quality="experimental" status="unofficial">
-    <name>elementary</name>
+    <name>elementary-overlay</name>
     <description lang="en">The elementary OS experience for Gentoo Linux.</description>
     <homepage>https://elementary.io//</homepage>
     <owner type="person">
